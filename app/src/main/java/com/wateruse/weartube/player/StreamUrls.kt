@@ -38,6 +38,26 @@ object StreamUrls {
     private const val BUDGET_FLOOR = 192L shl 10
     private const val BUDGET_CEILING = 2048L shl 10
 
+    /**
+     * VISIONOS URLs (`c=VISIONOS`) that carry no `n` throttling parameter are not subject to
+     * the 0.5–2MB cap measured on the pinned ANDROID/IOS URLs. They start with a large budget
+     * and may grow far beyond the old ceiling. This is a bet, not a measurement: a 403 still
+     * halves the budget and rotates exactly as before, so a wrong guess degrades to the old
+     * behaviour instead of breaking playback.
+     */
+    private const val OPEN_BUDGET_START = 16L shl 20
+    private const val OPEN_BUDGET_CEILING = 128L shl 20
+
+    private val N_PARAM = Regex("[?&]n=")
+    private val C_VISIONOS = Regex("[?&]c=VISIONOS(&|$)")
+
+    private fun looksUnthrottled(url: String) =
+        C_VISIONOS.containsMatchIn(url) && !N_PARAM.containsMatchIn(url)
+
+    /** True when [url] is VISIONOS-issued but still has an `n` param we cannot decipher. */
+    private fun needsNDecipher(url: String) =
+        C_VISIONOS.containsMatchIn(url) && N_PARAM.containsMatchIn(url)
+
     /** Minimum gap between player API calls for one video (bot-check safety). */
     private const val ROTATE_MIN_GAP_MS = 4_000L
     private const val PREFETCH_MIN_GAP_MS = 3_000L
@@ -59,6 +79,7 @@ object StreamUrls {
         var spare: String? = null,
         var budgetUsed: Long = 0,
         var budget: Long = BUDGET_START,
+        var ceiling: Long = BUDGET_CEILING,
         var lastRotateAt: Long = 0,
         var prefetching: Boolean = false,
     )
@@ -146,7 +167,10 @@ object StreamUrls {
     fun urlForRead(videoId: String, kind: Kind, height: Int, count: Long): String? {
         val st = state(videoId, kind, height)
         synchronized(st) {
-            if (st.url == null) st.url = fetchFresh(videoId, kind, height)
+            if (st.url == null) {
+                st.url = fetchFresh(videoId, kind, height)
+                st.url?.let { adoptBudgetFor(it, st, videoId, kind) }
+            }
             if (isUnthrottled(kind)) return st.url
 
             if (st.budgetUsed + count > st.budget) {
@@ -170,6 +194,17 @@ object StreamUrls {
         }
     }
 
+    private fun adoptBudgetFor(url: String, st: State, videoId: String, kind: Kind) {
+        if (looksUnthrottled(url)) {
+            st.budget = OPEN_BUDGET_START
+            st.ceiling = OPEN_BUDGET_CEILING
+            Log.i("WTStream", "VISIONOS $kind url for $videoId has no n param: open budget")
+        } else if (needsNDecipher(url)) {
+            // Would need the JS player's n-transform (NewPipeExtractor + Rhino) to be unthrottled.
+            Log.w("WTStream", "VISIONOS $kind url for $videoId carries n param: keeping tight budget")
+        }
+    }
+
     /** Record a successful read; eases the budget up while reads keep landing. */
     fun onRead(videoId: String, kind: Kind, height: Int, bytes: Long) {
         if (isUnthrottled(kind)) return
@@ -178,8 +213,8 @@ object StreamUrls {
             st.budgetUsed += bytes
             // Double rather than inch upward: each rotation costs a player API
             // request, so a budget that climbs slowly makes API traffic dwarf media.
-            if (st.budgetUsed >= st.budget / 2 && st.budget < BUDGET_CEILING) {
-                st.budget = minOf(BUDGET_CEILING, st.budget * 2)
+            if (st.budgetUsed >= st.budget / 2 && st.budget < st.ceiling) {
+                st.budget = minOf(st.ceiling, st.budget * 2)
             }
         }
     }
@@ -192,6 +227,11 @@ object StreamUrls {
         val st = state(videoId, kind, height)
         synchronized(st) {
             st.budget = maxOf(BUDGET_FLOOR, st.budget / 2)
+            // A refusal disproves the open-budget bet for this track: back to the measured cap.
+            if (st.ceiling > BUDGET_CEILING) {
+                st.ceiling = BUDGET_CEILING
+                st.budget = minOf(st.budget, BUDGET_CEILING)
+            }
             val spare = st.spare
             if (spare != null) {
                 st.url = spare

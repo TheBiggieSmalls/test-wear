@@ -50,13 +50,16 @@ committed — back it up if you intend to publish updates.
 WearTube talks to YouTube's InnerTube endpoints directly and plays streams with
 Media3/ExoPlayer. Two details do most of the heavy lifting:
 
-- **Pinned player client.** Current client versions return SABR responses with no
-  stream URLs at all. The app pins known-good versions and falls back across
-  several clients.
+- **Player clients.** The app first asks for streams as NewPipe's current VISIONOS
+  client (youtubei.googleapis.com, visitorData, per-request `cpn`). If that is
+  refused it falls back to pinned ANDROID/IOS versions, because current
+  ANDROID/IOS versions return SABR responses with no stream URLs at all.
 - **Per-URL byte budgets.** A googlevideo URL serves roughly 0.5–2MB in total and
   then refuses everything, regardless of how small each range is. The app tracks
   a budget per URL, prefetches a replacement before it runs out, and swaps
   transparently underneath ExoPlayer, so a refusal never reaches the decoder.
+  VISIONOS URLs without an `n` throttling parameter start with a much larger
+  budget; the first refusal puts that track back on the measured cap.
 
 ## Notes
 

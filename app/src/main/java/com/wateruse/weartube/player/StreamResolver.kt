@@ -14,7 +14,8 @@ import java.util.Locale
  * Turns a videoId into playable stream URLs.
  *
  * Rules carried over from WristTube (all measured, don't relitigate):
- *  - iOS client pinned to 20.10.4 first; newest client versions withhold URLs (SABR).
+ *  - VISIONOS (NewPipe's current client) first; falls back to the pinned ANDROID 20.10.38,
+ *    then IOS 20.10.4 — newest ANDROID/IOS versions withhold URLs (SABR).
  *  - H.264 (avc1) video + AAC (mp4a) audio only.
  *  - Muxed itag 18 (360p) is the cheapest reliable rendition; prefer it for Auto.
  *  - Audio language: device language -> audioIsDefault -> lowest bitrate. Formats
@@ -64,7 +65,8 @@ object StreamResolver {
             val index = (startClient + offset) % clients.size
             val client = clients[index]
             try {
-                val resp = InnerTube.player(videoId, client)
+                val cpn = if (client.gapis) InnerTube.newCpn() else null
+                val resp = InnerTube.player(videoId, client, cpn)
                 val status = resp.optJSONObject("playabilityStatus")
                 val ok = status?.optString("status") == "OK"
                 if (!ok) {
@@ -77,7 +79,7 @@ object StreamResolver {
                         ?: status?.optString("status") ?: "Not playable"
                     continue
                 }
-                val bundle = buildBundle(videoId, resp, index, client.ua) ?: continue
+                val bundle = buildBundle(videoId, resp, index, client.ua, cpn) ?: continue
                 android.util.Log.i("WTStream", "resolved $videoId via ${client.name}/${client.version} (idx $index)")
                 synchronized(cache) { cache[videoId] = bundle }
                 job.complete(bundle)
@@ -100,7 +102,15 @@ object StreamResolver {
         synchronized(cache) { cache.remove(videoId) }
     }
 
-    private fun buildBundle(videoId: String, resp: JSONObject, clientIndex: Int, streamUa: String): StreamBundle? {
+    /** NewPipe appends the request's cpn to every stream URL of the client that issued it. */
+    private fun JSONObject.streamUrl(cpn: String?): String {
+        val u = optString("url")
+        return if (u.isEmpty() || cpn == null) u else "$u&cpn=$cpn"
+    }
+
+    private fun buildBundle(
+        videoId: String, resp: JSONObject, clientIndex: Int, streamUa: String, cpn: String? = null,
+    ): StreamBundle? {
         val streaming = resp.optJSONObject("streamingData") ?: return null
         val details = resp.optJSONObject("videoDetails")
         val title = details?.optString("title").orEmpty()
@@ -114,7 +124,7 @@ object StreamResolver {
         streaming.optJSONArray("formats")?.let { formats ->
             for (i in 0 until formats.length()) {
                 val f = formats.optJSONObject(i) ?: continue
-                val url = f.optString("url")
+                val url = f.streamUrl(cpn)
                 if (url.isEmpty()) continue
                 val mime = f.optString("mimeType")
                 if (f.optInt("itag") == 18 || (mime.contains("avc1") && mime.contains("mp4a"))) {
@@ -125,8 +135,8 @@ object StreamResolver {
         }
 
         val adaptive = streaming.optJSONArray("adaptiveFormats")
-        val audioUrl = pickAudio(adaptive)
-        val videoByHeight = pickVideos(adaptive)
+        val audioUrl = pickAudio(adaptive, cpn)
+        val videoByHeight = pickVideos(adaptive, cpn)
 
         if (muxedUrl != null) {
             choices.add(StreamChoice(label = "360p", height = 360, muxedUrl = muxedUrl, videoUrl = null, audioUrl = null))
@@ -146,14 +156,14 @@ object StreamResolver {
     }
 
     /** height -> url for H.264 video-only streams, best (highest bitrate) per height, capped at 480. */
-    private fun pickVideos(adaptive: JSONArray?): Map<Int, String> {
+    private fun pickVideos(adaptive: JSONArray?, cpn: String?): Map<Int, String> {
         adaptive ?: return emptyMap()
         val best = HashMap<Int, Pair<Long, String>>()
         for (i in 0 until adaptive.length()) {
             val f = adaptive.optJSONObject(i) ?: continue
             val mime = f.optString("mimeType")
             if (!mime.startsWith("video/mp4") || !mime.contains("avc1")) continue
-            val url = f.optString("url")
+            val url = f.streamUrl(cpn)
             if (url.isEmpty()) continue
             val height = f.optInt("height")
             if (height !in listOf(144, 240, 360, 480)) continue
@@ -165,7 +175,7 @@ object StreamResolver {
     }
 
     /** Device language -> audioIsDefault -> lowest bitrate (untagged formats compete on bitrate). */
-    private fun pickAudio(adaptive: JSONArray?): String? {
+    private fun pickAudio(adaptive: JSONArray?, cpn: String?): String? {
         adaptive ?: return null
         data class A(val url: String, val bitrate: Long, val langMatch: Boolean, val isDefault: Boolean, val tagged: Boolean)
         val lang = Locale.getDefault().language
@@ -174,7 +184,7 @@ object StreamResolver {
             val f = adaptive.optJSONObject(i) ?: continue
             val mime = f.optString("mimeType")
             if (!mime.startsWith("audio/mp4") || !mime.contains("mp4a")) continue
-            val url = f.optString("url")
+            val url = f.streamUrl(cpn)
             if (url.isEmpty()) continue
             // itags 599/600 are the "ultralow" AAC/Opus DRC renditions. They are the
             // lowest-bitrate mp4a entries, so a naive cheapest-wins pick lands on them,
