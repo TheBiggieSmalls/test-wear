@@ -107,9 +107,11 @@ object Parsers {
         return null
     }
 
-    private val viewsRe = Regex("""^[\d.,]+[KMB]?\s+\S*view""", RegexOption.IGNORE_CASE)
-    private val agoRe = Regex("""ago$""", RegexOption.IGNORE_CASE)
-    private val watchingRe = Regex("""watching""", RegexOption.IGNORE_CASE)
+    // English + Dutch: with a Dutch device locale YouTube sends "3 dagen geleden" and
+    // "1,2K weergaven", which the English-only patterns used to drop.
+    private val viewsRe = Regex("""^[\d.,]+\s*\S*\s*(\S*view|weergave)""", RegexOption.IGNORE_CASE)
+    private val agoRe = Regex("""(ago|geleden)$""", RegexOption.IGNORE_CASE)
+    private val watchingRe = Regex("""watching|kijkers|kijken""", RegexOption.IGNORE_CASE)
 
     // ---------- lockupViewModel ----------
 

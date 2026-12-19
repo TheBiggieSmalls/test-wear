@@ -107,7 +107,7 @@ object Repo {
             if (recs.isNotEmpty() || subsFeed.isNotEmpty()) {
                 val seen = HashSet<String>()
                 subsFeed.forEach { seen.add(it.id) }
-                return@withContext HomeFeed(subsFeed, recs.filter { seen.add(it.id) })
+                return@withContext HomeFeed(newestFirst(subsFeed), recs.filter { seen.add(it.id) })
             }
             // both empty -> fall through to the local strategy below
         }
@@ -125,7 +125,7 @@ object Repo {
                 }
             }.map { it.await() }
 
-            val subVideos = interleave(perChannel)
+            val subVideos = newestFirst(interleave(perChannel))
 
             val recents = Store.history().take(3)
             val relatedLists = recents.map { v ->
@@ -190,6 +190,36 @@ object Repo {
             emptyList()
         }
     }
+
+    private val agoParse = Regex(
+        """(\d+)\s+(sec\w*|min\w*|uur|hour\w*|dag\w*|day\w*|we+k\w*|maand\w*|month\w*|jaar|year\w*)\s+(?:ago|geleden)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** "3 days ago" / "3 dagen geleden" / "Streamed 2 hours ago" -> minutes. Unreadable text sorts last. */
+    private fun ageMinutes(published: String): Long {
+        val m = agoParse.find(published) ?: return Long.MAX_VALUE
+        val n = m.groupValues[1].toLongOrNull() ?: return Long.MAX_VALUE
+        val unit = m.groupValues[2].lowercase()
+        val perUnit = when {
+            unit.startsWith("sec") -> 0L
+            unit.startsWith("min") -> 1L
+            unit.startsWith("uur") || unit.startsWith("hour") -> 60L
+            unit.startsWith("dag") || unit.startsWith("day") -> 1_440L
+            unit.startsWith("wee") || unit.startsWith("wek") -> 10_080L
+            unit.startsWith("maa") || unit.startsWith("mon") -> 43_200L
+            else -> 525_600L // jaar / year
+        }
+        return n * perUnit
+    }
+
+    /**
+     * YouTube's subscriptions feed (and our merge of per-channel lists) is not in upload
+     * order. Sort by the age shown on each card, live streams first. sortedBy is stable, so
+     * videos of the same age keep the order they arrived in.
+     */
+    private fun newestFirst(list: List<Video>): List<Video> =
+        list.sortedBy { if (it.isLive) 0L else ageMinutes(it.published) }
 
     private fun interleave(lists: List<List<Video>>): List<Video> {
         val out = ArrayList<Video>()
